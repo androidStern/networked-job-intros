@@ -1,0 +1,537 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Networked Job Intros — Roster Broadcast Graph</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <!-- React + Babel (CDN) -->
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+  <script crossorigin src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <style>
+    html, body { margin:0; padding:0; height:100%; font-family: system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, "Helvetica Neue", Arial, "Noto Sans", "Apple Color Emoji", "Segoe UI Emoji"; }
+    #root { height:100%; display:flex; }
+    .app { display:flex; width:100%; height:100%; }
+    .sidebar { width:360px; min-width:320px; max-width:420px; border-right:1px solid #e5e7eb; padding:16px; overflow:auto; }
+    .section { margin-bottom:18px; }
+    .section h3 { margin:0 0 8px 0; font-size:14px; text-transform:uppercase; letter-spacing:.04em; color:#374151; }
+    .small { font-size:12px; color:#6b7280; line-height:1.4; }
+    .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:6px 0; }
+    .row > * { flex:1; }
+    select, input[type="text"], input[type="number"] { width:100%; padding:6px 8px; border:1px solid #d1d5db; border-radius:6px; font-size:14px; }
+    button { padding:8px 10px; border:1px solid #d1d5db; background:#fff; border-radius:6px; cursor:pointer; font-size:14px; }
+    button.primary { background:#111827; color:#fff; border-color:#111827; }
+    button.ghost { background:#fff; color:#111827; border-color:#e5e7eb; }
+    button:disabled { opacity:.55; cursor:not-allowed; }
+    .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; border:1px solid #e5e7eb; color:#374151; }
+    .list { border:1px solid #e5e7eb; border-radius:8px; padding:8px; max-height:180px; overflow:auto; background:#fafafa; }
+    .list-item { display:flex; align-items:center; justify-content:space-between; padding:6px 4px; border-bottom:1px dashed #eee; }
+    .list-item:last-child { border-bottom:none; }
+    .legend { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+    .legend .key { display:flex; align-items:center; gap:6px; font-size:12px; color:#374151; }
+    .legend .line { width:22px; height:0; border-bottom:3px solid #2563eb; }
+    .legend .line.gray { border-bottom:3px dotted #9ca3af; }
+    .legend .line.used { border-bottom:3px solid #10b981; }
+    .legend .node { width:14px; height:14px; border-radius:50%; background:#111827; }
+    .legend .node.candidate { width:14px; height:14px; background:#9333ea; clip-path: polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%); border-radius:0; }
+    .canvas { flex:1; position:relative; }
+    .topbar { display:flex; justify-content:space-between; align-items:center; padding:10px 12px; border-bottom:1px solid #e5e7eb; }
+    .metrics { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+    .badge { font-size:12px; padding:4px 8px; border-radius:6px; background:#eef2ff; color:#1f2937; }
+    .hint { position:absolute; right:12px; bottom:12px; font-size:12px; color:#6b7280; background:#fff; border:1px solid #e5e7eb; padding:6px 8px; border-radius:8px; }
+    .divider { height:1px; background:#e5e7eb; margin:10px 0; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script type="text/babel" data-presets="env,react">
+    const byId = (xs, id) => xs.find(x => x.id === id);
+    const unique = (xs) => Array.from(new Set(xs));
+    const clamp = (n, a, b) => Math.max(a, Math.min(b, n));
+
+    function radialLayout(nodes, w, h) {
+      const cx = w/2, cy = h/2;
+      const r = Math.min(w, h) * 0.36;
+      const angleStep = (2 * Math.PI) / nodes.length;
+      const pos = {};
+      nodes.forEach((n, i) => {
+        const a = i * angleStep - Math.PI/2;
+        pos[n.id] = { x: cx + r * Math.cos(a), y: cy + r * Math.sin(a) };
+      });
+      return pos;
+    }
+
+    function buildAdjacency(edges) {
+      const adj = new Map();
+      edges.forEach(e => {
+        if (!adj.has(e.from)) adj.set(e.from, new Set());
+        adj.get(e.from).add(e.to);
+      });
+      return adj;
+    }
+
+    function bfsLevels(startId, edges, maxDepth) {
+      const adj = buildAdjacency(edges);
+      const seen = new Set([startId]);
+      const levels = [[startId]];
+      let depth = 0;
+      while (depth < maxDepth) {
+        const frontier = [];
+        for (const u of levels[depth]) {
+          const nbrs = Array.from(adj.get(u) ?? []);
+          for (const v of nbrs) {
+            if (!seen.has(v)) {
+              seen.add(v);
+              frontier.push(v);
+            }
+          }
+        }
+        if (frontier.length === 0) break;
+        levels.push(unique(frontier));
+        depth += 1;
+      }
+      return levels;
+    }
+
+    function edgesAlongLevels(levels, edges) {
+      const used = [];
+      const levelIdx = new Map();
+      levels.forEach((lvl, i) => lvl.forEach(id => levelIdx.set(id, i)));
+      edges.forEach(e => {
+        const fromL = levelIdx.get(e.from);
+        const toL = levelIdx.get(e.to);
+        if (fromL !== undefined && toL === fromL + 1) used.push(e);
+      });
+      return used;
+    }
+
+    const initialNodes = [
+      { id:"andrew", name:"Andrew Stern", role:"referrer" },
+      { id:"jim",    name:"Jim O’Neill", role:"referrer" },
+      { id:"maya",   name:"Maya Chen", role:"referrer" },
+      { id:"lee",    name:"Lee Garcia", role:"referrer" },
+      { id:"carla",  name:"Carla Patel", role:"referrer" },
+      { id:"omar",   name:"Omar Khan", role:"referrer" },
+      { id:"priya",  name:"Priya Singh", role:"referrer" },
+      { id:"zoe",    name:"Zoe Miller", role:"referrer" },
+      { id:"tim",    name:"Tim Brooks", role:"referrer" },
+      { id:"nina",   name:"Nina Park", role:"referrer" }
+    ];
+
+    const seedRoster = [
+      { from:"andrew", to:"jim" },
+      { from:"andrew", to:"maya" },
+      { from:"jim", to:"lee" },
+      { from:"jim", to:"carla" },
+      { from:"maya", to:"omar" },
+      { from:"maya", to:"priya" },
+      { from:"lee", to:"zoe" },
+      { from:"priya", to:"tim" },
+      { from:"omar", to:"nina" }
+    ];
+
+    const seedLinked = [
+      { a:"andrew", b:"lee" },
+      { a:"andrew", b:"jim" },
+      { a:"maya", b:"carla" },
+      { a:"omar", b:"priya" },
+      { a:"zoe", b:"tim" },
+      { a:"nina", b:"lee" },
+    ];
+
+    function App() {
+      const [nodes] = React.useState(initialNodes);
+      const [roster, setRoster] = React.useState(seedRoster);
+      const [linked, setLinked] = React.useState(seedLinked);
+      const [showLinked, setShowLinked] = React.useState(true);
+
+      const [pendingInvites, setPendingInvites] = React.useState([]);
+      const [inviteFrom, setInviteFrom] = React.useState("andrew");
+      const [inviteTo, setInviteTo] = React.useState("jim");
+
+      const [startRef, setStartRef] = React.useState("andrew");
+      const [candidateName, setCandidateName] = React.useState("Alex (Candidate)");
+      const [maxDepth, setMaxDepth] = React.useState(2);
+      const [active, setActive] = React.useState(false);
+      const [levels, setLevels] = React.useState([]);
+      const [step, setStep] = React.useState(0);
+      const [forwardChoice, setForwardChoice] = React.useState({});
+      const [usedEdges, setUsedEdges] = React.useState([]);
+
+      const svgRef = React.useRef(null);
+      const [size, setSize] = React.useState({ w: 1040, h: 680 });
+      const [pos, setPos] = React.useState(() => radialLayout(nodes, 1040, 680));
+      const [drag, setDrag] = React.useState(null);
+
+      React.useEffect(() => {
+        function handleResize() {
+          const w = window.innerWidth - 360;
+          const h = window.innerHeight;
+          const W = clamp(w, 680, 1600);
+          const H = clamp(h, 520, 1200);
+          setSize({ w: W, h: H });
+        }
+        handleResize();
+        window.addEventListener("resize", handleResize);
+        return () => window.removeEventListener("resize", handleResize);
+      }, []);
+
+      React.useEffect(() => {
+        setPos(p => Object.keys(p).length ? p : radialLayout(nodes, size.w, size.h));
+      }, [nodes, size]);
+
+      const potentialLevels = React.useMemo(
+        () => bfsLevels(startRef, roster, maxDepth),
+        [startRef, roster, maxDepth]
+      );
+      const potentialReach = React.useMemo(
+        () => Array.from(new Set([].concat(...potentialLevels))).length - 1,
+        [potentialLevels]
+      );
+
+      function sendInvite() {
+        if (inviteFrom === inviteTo) return;
+        const exists = roster.some(e => e.from === inviteFrom && e.to === inviteTo);
+        const alreadyPending = pendingInvites.some(e => e.from === inviteFrom && e.to === inviteTo);
+        if (exists || alreadyPending) return;
+        setPendingInvites(p => [...p, { from: inviteFrom, to: inviteTo }]);
+      }
+
+      function acceptInvite(inv) {
+        setRoster(r => [...r, { from: inv.from, to: inv.to }]);
+        setPendingInvites(p => p.filter(x => !(x.from === inv.from && x.to === inv.to)));
+      }
+
+      function rejectInvite(inv) {
+        setPendingInvites(p => p.filter(x => !(x.from === inv.from && x.to === inv.to)));
+      }
+
+      function removeEdge(edge) {
+        setRoster(r => r.filter(e => !(e.from === edge.from && e.to === edge.to)));
+      }
+
+      function resetBroadcast() {
+        setActive(false);
+        setLevels([]);
+        setStep(0);
+        setForwardChoice({});
+        setUsedEdges([]);
+      }
+
+      function startBroadcast() {
+        const L0 = [[startRef]];
+        setLevels(L0);
+        setStep(0);
+        setForwardChoice({ [startRef]: true });
+        setActive(true);
+        setUsedEdges([]);
+      }
+
+      function stepForward() {
+        if (!active) return;
+        const current = levels[step] ?? [];
+        const adj = buildAdjacency(roster);
+        const seen = new Set([].concat(...levels));
+        const next = [];
+        const hopEdges = [];
+
+        current.forEach(u => {
+          if (!forwardChoice[u]) return;
+          const nbrs = Array.from(adj.get(u) ?? []);
+          nbrs.forEach(v => {
+            if (!seen.has(v)) {
+              next.push(v);
+              hopEdges.push({ from: u, to: v });
+            }
+          });
+        });
+
+        if (next.length === 0 || step + 1 >= maxDepth) {
+          const finalLevels = [...levels];
+          if (next.length) finalLevels.push(unique(next));
+          setLevels(finalLevels);
+          setUsedEdges(edgesAlongLevels(finalLevels, roster));
+          setActive(false);
+          return;
+        }
+
+        const newLevels = [...levels, unique(next)];
+        setLevels(newLevels);
+        setStep(step + 1);
+        setUsedEdges(edgesAlongLevels(newLevels, roster));
+        const defaults = {};
+        unique(next).forEach(id => { defaults[id] = true; });
+        setForwardChoice(fc => ({ ...fc, ...defaults }));
+      }
+
+      function closeAvailability() {
+        setActive(false);
+      }
+
+      function onMouseDownNode(id, ev) {
+        const svg = svgRef.current;
+        if (!svg) return;
+        const pt = svg.createSVGPoint();
+        pt.x = ev.clientX; pt.y = ev.clientY;
+        const ctm = svg.getScreenCTM();
+        const sp = pt.matrixTransform(ctm.inverse());
+        const dx = sp.x - pos[id].x;
+        const dy = sp.y - pos[id].y;
+        setDrag({ id, dx, dy });
+      }
+
+      function onMouseMove(ev) {
+        if (!drag) return;
+        const svg = svgRef.current;
+        const pt = svg.createSVGPoint();
+        pt.x = ev.clientX; pt.y = ev.clientY;
+        const ctm = svg.getScreenCTM();
+        const sp = pt.matrixTransform(ctm.inverse());
+        setPos(p => ({
+          ...p,
+          [drag.id]: {
+            x: clamp(sp.x - drag.dx, 40, size.w - 40),
+            y: clamp(sp.y - drag.dy, 40, size.h - 40)
+          }
+        }));
+      }
+
+      function onMouseUp() { setDrag(null); }
+
+      const notifiedSet = new Set([].concat(...levels));
+      const currentFrontier = levels[step] ?? [];
+
+      return (
+        <div className="app">
+          <div className="sidebar">
+            <div className="section">
+              <h3>What you’re seeing</h3>
+              <div className="small">
+                Directed edges are <strong>rosters</strong> (who you notify). Dotted edges are <strong>LinkedIn</strong> connections and have no effect on broadcast. A candidate is a purple diamond referenced by the starter only. Add or remove roster links to see reach change. Broadcast ripples 2–3 layers with optional relays.
+              </div>
+              <div className="divider"></div>
+              <div className="legend">
+                <div className="key"><span className="line"></span>Roster</div>
+                <div className="key"><span className="line gray"></span>LinkedIn overlay</div>
+                <div className="key"><span className="line used"></span>Used in broadcast</div>
+                <div className="key"><span className="node"></span>Referrer</div>
+                <div className="key"><span className="node candidate"></span>Candidate</div>
+              </div>
+            </div>
+
+            <div className="section">
+              <h3>1) Build rosters (mutual consent)</h3>
+              <div className="row">
+                <select value={inviteFrom} onChange={e => setInviteFrom(e.target.value)}>
+                  {nodes.map(n => <option key={n.id} value={n.id}>{n.name}</option>)}
+                </select>
+                <span style={{flex:"none"}}>adds</span>
+                <select value={inviteTo} onChange={e => setInviteTo(e.target.value)}>
+                  {nodes.filter(n => n.id !== inviteFrom).map(n => <option key={n.id} value={n.id}>{n.name}</option>)}
+                </select>
+              </div>
+              <div className="row">
+                <button onClick={sendInvite}>Send request</button>
+              </div>
+              <div className="small">Roster is a one-way list. “A → B” means A will notify B. Not a friendship.</div>
+
+              <div className="row" style={{marginTop:10}}>
+                <label className="row" style={{alignItems:"center"}}>
+                  <input type="checkbox" checked={showLinked} onChange={e => setShowLinked(e.target.checked)} />
+                  Show LinkedIn overlay
+                </label>
+              </div>
+
+              <div className="row">
+                <div className="list" style={{flex:1}}>
+                  <div className="small" style={{marginBottom:6}}><strong>Pending invites</strong></div>
+                  {pendingInvites.length === 0 && <div className="small">None</div>}
+                  {pendingInvites.map((inv, i) => {
+                    const fromN = byId(nodes, inv.from), toN = byId(nodes, inv.to);
+                    return (
+                      <div key={i} className="list-item">
+                        <div style={{fontSize:13}}>
+                          {(fromN && fromN.name) || inv.from} → {(toN && toN.name) || inv.to}
+                        </div>
+                        <div>
+                          <button className="ghost" onClick={() => acceptInvite(inv)}>Accept</button>
+                          <button className="ghost" onClick={() => rejectInvite(inv)} style={{marginLeft:6}}>Reject</button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="row">
+                <div className="list" style={{flex:1}}>
+                  <div className="small" style={{marginBottom:6}}><strong>Current roster links</strong></div>
+                  {roster.length === 0 && <div className="small">No roster links yet</div>}
+                  {roster.map((e, i) => {
+                    const f = byId(nodes, e.from), t = byId(nodes, e.to);
+                    return (
+                      <div key={i} className="list-item">
+                        <div style={{fontSize:13}}>
+                          {(f && f.name) || e.from} → {(t && t.name) || e.to}
+                        </div>
+                        <div>
+                          <button className="ghost" onClick={() => removeEdge(e)}>Remove</button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            <div className="section">
+              <h3>2) Initial broadcast</h3>
+              <div className="row">
+                <select value={startRef} onChange={e => { setStartRef(e.target.value); resetBroadcast(); }}>
+                  {nodes.map(n => <option key={n.id} value={n.id}>{n.name}</option>)}
+                </select>
+              </div>
+              <div className="row">
+                <input type="text" value={candidateName} onChange={e => setCandidateName(e.target.value)} />
+              </div>
+              <div className="row">
+                <label className="row" style={{alignItems:"center"}}>
+                  Depth:
+                  <input type="number" min="1" max="5" value={maxDepth}
+                         onChange={e => setMaxDepth(clamp(parseInt(e.target.value || "2",10),1,5))} />
+                </label>
+              </div>
+              <div className="row">
+                <button className="primary" onClick={startBroadcast}>Start broadcast</button>
+                <button onClick={resetBroadcast}>Reset</button>
+              </div>
+              <div className="small">Depth is how many relay layers can forward. Typical is 2–3.</div>
+            </div>
+
+            <div className="section">
+              <h3>3) Relay forwarding</h3>
+              <div className="row">
+                <button className="primary" onClick={stepForward} disabled={!active}>Next step</button>
+                <button onClick={closeAvailability} disabled={!active}>Close availability</button>
+              </div>
+              <div className="list">
+                <div className="small" style={{marginBottom:6}}><strong>Current frontier</strong></div>
+                {(currentFrontier.length === 0) && <div className="small">None</div>}
+                {currentFrontier.map(id => {
+                  const n = byId(nodes, id);
+                  return (
+                    <label key={id} className="list-item" title="Toggle to simulate whether this person forwards">
+                      <div style={{fontSize:13}}>{(n && n.name) || id}</div>
+                      <div>
+                        <input
+                          type="checkbox"
+                          checked={Boolean(forwardChoice[id])}
+                          onChange={e => setForwardChoice(fc => ({ ...fc, [id]: e.target.checked }))}
+                        />
+                        <span className="small" style={{marginLeft:6}}>Forward</span>
+                      </div>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          <div className="canvas" onMouseMove={onMouseMove} onMouseUp={onMouseUp}>
+            <div className="topbar">
+              <div className="metrics">
+                <span className="badge">Start: {(byId(nodes, startRef) && byId(nodes, startRef).name) || startRef}</span>
+                <span className="badge">Depth: {maxDepth}</span>
+                <span className="badge">Potential reach: {potentialReach}</span>
+                <span className="badge">Notified: {Math.max(0, notifiedSet.size - 1)}</span>
+              </div>
+              <span className="small">Drag nodes to rearrange</span>
+            </div>
+
+            <svg ref={svgRef} width={size.w} height={size.h} style={{display:"block"}}>
+              <defs>
+                <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto" markerUnits="strokeWidth">
+                  <path d="M0,0 L0,6 L9,3 z" fill="#2563eb" />
+                </marker>
+                <marker id="arrowUsed" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto" markerUnits="strokeWidth">
+                  <path d="M0,0 L0,6 L9,3 z" fill="#10b981" />
+                </marker>
+              </defs>
+
+              {showLinked && linked.map((e, i) => {
+                const p1 = pos[e.a] || {x:0,y:0}, p2 = pos[e.b] || {x:0,y:0};
+                return <line key={"lnk"+i} x1={p1.x} y1={p1.y} x2={p2.x} y2={p2.y}
+                             stroke="#9ca3af" strokeWidth="2.5" strokeDasharray="4 5" opacity="0.7" />;
+              })}
+
+              {roster.map((e, i) => {
+                const from = pos[e.from], to = pos[e.to];
+                if (!from || !to) return null;
+                const used = usedEdges.some(x => x.from === e.from && x.to === e.to);
+                const dx = to.x - from.x, dy = to.y - from.y;
+                const len = Math.hypot(dx, dy) || 1;
+                const ux = dx / len, uy = dy / len;
+                const padFrom = 22, padTo = 22;
+                const x1 = from.x + ux * padFrom, y1 = from.y + uy * padFrom;
+                const x2 = to.x - ux * padTo,   y2 = to.y - uy * padTo;
+                return (
+                  <line key={"r"+i}
+                        x1={x1} y1={y1} x2={x2} y2={y2}
+                        stroke={used ? "#10b981" : "#2563eb"}
+                        strokeWidth={used ? 3.5 : 2.5}
+                        markerEnd={used ? "url(#arrowUsed)" : "url(#arrow)"}
+                        opacity={1}/>
+                );
+              })}
+
+              {(active || levels.length > 0) ? (() => {
+                const s = pos[startRef] || {x:size.w/2, y:size.h/2};
+                const c = { x: s.x, y: s.y - 80 };
+                return (
+                  <>
+                    <line x1={s.x} y1={s.y - 20} x2={c.x} y2={c.y + 16}
+                          stroke="#9333ea" strokeWidth="2" strokeDasharray="4 4" />
+                    <g transform={`translate(${c.x-10},${c.y-10})`}>
+                      <rect x="0" y="0" width="20" height="20" fill="#9333ea"
+                            transform="rotate(45,10,10)" />
+                    </g>
+                    <text x={c.x} y={c.y - 18} textAnchor="middle" fontSize="12" fill="#4b5563">{candidateName}</text>
+                  </>
+                );
+              })() : null}
+
+              {nodes.map(n => {
+                const p = pos[n.id] || {x:0,y:0};
+                const notified = notifiedSet.has(n.id);
+                const inFrontier = (levels[step] ?? []).includes(n.id);
+                return (
+                  <g key={n.id}
+                     transform={`translate(${p.x},${p.y})`}
+                     onMouseDown={(ev)=>onMouseDownNode(n.id, ev)}
+                     style={{cursor:"grab"}}>
+                    {notified && <circle r="22" fill="#10b981" opacity="0.12"></circle>}
+                    {inFrontier && <circle r="26" fill="none" stroke="#10b981" strokeWidth="2" opacity="0.5"></circle>}
+
+                    <circle r="16" fill="#111827"></circle>
+                    <text y="4" textAnchor="middle" fontSize="11" fill="#fff">
+                      {n.name.split(" ").map(s => s[0]).join("").slice(0,2)}
+                    </text>
+                    <text y="32" textAnchor="middle" fontSize="12" fill="#374151">{n.name}</text>
+                  </g>
+                );
+              })}
+            </svg>
+
+            <div className="hint">
+              Separate from LinkedIn. Rosters are directional and consented. Minimal friction intros via controlled relays.
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+  </script>
+</body>
+</html>
